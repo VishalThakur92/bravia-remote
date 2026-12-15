@@ -257,6 +257,54 @@ namespace BraviaRemote
         }
     }
 
+    // Horizontal slider: fires Changed while dragging / scrolling; caller debounces writes.
+    class Slider : FlatControl
+    {
+        public int Min, Max = 50, Value;
+        public Action<int> Changed;
+        public bool Dragging;
+
+        void Set(int v)
+        {
+            v = Math.Max(Min, Math.Min(Max, v));
+            if (v == Value) return;
+            Value = v;
+            Invalidate();
+            if (Changed != null) Changed(v);
+        }
+
+        void Apply(int x)
+        {
+            float pad = Theme.S(10), t = (x - pad) / Math.Max(1f, Width - 2 * pad);
+            t = Math.Max(0f, Math.Min(1f, t));
+            Set(Min + (int)Math.Round(t * (Max - Min)));
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e) { if (Enabled) { Dragging = true; Capture = true; Apply(e.X); } base.OnMouseDown(e); }
+        protected override void OnMouseMove(MouseEventArgs e) { if (Dragging) Apply(e.X); base.OnMouseMove(e); }
+        protected override void OnMouseUp(MouseEventArgs e) { Dragging = false; Capture = false; base.OnMouseUp(e); }
+        protected override void OnMouseWheel(MouseEventArgs e) { if (Enabled) Set(Value + Math.Sign(e.Delta)); base.OnMouseWheel(e); }
+        protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
+        public void Step(int d) { if (Enabled) Set(Value + d); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            Theme.Prepare(g, this);
+            float pad = Theme.S(10), cy = Height / 2f, th = Theme.S(4);
+            float t = Max > Min ? (Value - Min) / (float)(Max - Min) : 0f;
+            float x = pad + t * (Width - 2 * pad);
+            using (var p = Theme.Round(new RectangleF(pad, cy - th / 2, Width - 2 * pad, th), th / 2))
+            using (var b = new SolidBrush(Theme.Hover)) g.FillPath(b, p);
+            var ink = Enabled ? Theme.Ink : Theme.Muted;
+            if (x > pad)
+                using (var p = Theme.Round(new RectangleF(pad, cy - th / 2, x - pad, th), th / 2))
+                using (var b = new SolidBrush(ink)) g.FillPath(b, p);
+            float r = (hover || Dragging) ? Theme.S(8) : Theme.S(7);
+            using (var b = new SolidBrush(ink)) g.FillEllipse(b, x - r, cy - r, 2 * r, 2 * r);
+        }
+    }
+
     class Overlay : Control
     {
         public string Title = "Connecting to your TV", Detail = "";
@@ -600,7 +648,7 @@ namespace BraviaRemote
 
     class RemoteForm : Form
     {
-        const int W = 340, H = 764;
+        const int W = 340, H = 812;
         static readonly string[] Kids = { "Hill Climb Racing", "Crossy Road", "Red Ball 4", "Subway Surfers", "BADLAND" };
 
         readonly Tv tv = new Tv();
@@ -613,6 +661,59 @@ namespace BraviaRemote
         readonly Timer poll = new Timer { Interval = 4000 };
         readonly ToolTip tips = new ToolTip();
         volatile bool connected, connecting, polling;
+        readonly Slider bright = new Slider();
+        readonly Label brightValue = new Label();
+        readonly object brightLock = new object();
+        int brightPending = -1;
+        DateTime brightTouched = DateTime.MinValue;
+
+        // Coalesces slider moves: at most one setPictureQualitySettings in flight, always ending on the latest value.
+        void QueueBrightness(int v)
+        {
+            brightTouched = DateTime.Now;
+            lock (brightLock)
+            {
+                var idle = brightPending < 0;
+                brightPending = v;
+                if (!idle) return;
+            }
+            Run(() =>
+            {
+                while (true)
+                {
+                    int value;
+                    lock (brightLock)
+                    {
+                        if (brightPending < 0) return;
+                        value = brightPending;
+                    }
+                    try { tv.SetBrightness(value); }
+                    catch { SetStatus("TV didn't accept brightness (try another picture mode)", Theme.Amber); }
+                    lock (brightLock)
+                    {
+                        if (brightPending == value) { brightPending = -1; return; }
+                    }
+                }
+            });
+        }
+
+        void UpdateBrightness()
+        {
+            int v, min, max;
+            try
+            {
+                if (!tv.Brightness(out v, out min, out max)) { Ui(() => { bright.Enabled = false; brightValue.Text = "–"; }); return; }
+            }
+            catch { return; }
+            Ui(() =>
+            {
+                if (bright.Dragging || brightPending >= 0 || (DateTime.Now - brightTouched).TotalSeconds < 3) return;
+                bright.Min = min; bright.Max = max; bright.Value = v;
+                bright.Enabled = true;
+                bright.Invalidate();
+                brightValue.Text = v.ToString();
+            });
+        }
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
@@ -675,15 +776,32 @@ namespace BraviaRemote
             Circle(Glyph.Play, "Play / Pause", 147, 548, 46, () => SendKey("PlayPause")).IconSize = 11f;
             Circle(Glyph.Forward, "Fast forward", 204, 548, 46, () => SendKey("Forward")).IconSize = 11f;
 
+            var sun = new Label { Text = "", Font = Theme.Icon(12f), ForeColor = Theme.Muted, BackColor = Theme.Bg, TextAlign = ContentAlignment.MiddleCenter };
+            sun.SetBounds(S(22), S(608), S(28), S(34));
+            tips.SetToolTip(sun, "TV brightness  ( [ and ] keys )");
+            Controls.Add(sun);
+            bright.SetBounds(S(52), S(608), S(228), S(34));
+            bright.Enabled = false;
+            bright.Changed = v => { brightValue.Text = v.ToString(); QueueBrightness(v); };
+            tips.SetToolTip(bright, "TV brightness  ( [ and ] keys )");
+            Controls.Add(bright);
+            brightValue.SetBounds(S(282), S(608), S(36), S(34));
+            brightValue.Font = Theme.Text(9.5f);
+            brightValue.ForeColor = Theme.Muted;
+            brightValue.BackColor = Theme.Bg;
+            brightValue.TextAlign = ContentAlignment.MiddleRight;
+            brightValue.Text = "–";
+            Controls.Add(brightValue);
+
             var quick = new[] { "YouTube", "Netflix", "Prime Video" };
             for (int i = 0; i < quick.Length; i++)
             {
                 var name = quick[i];
-                var chip = Chip(quick[i], 24 + i * 100, 614, 92, () => Launch(name));
+                var chip = Chip(quick[i], 24 + i * 100, 662, 92, () => Launch(name));
                 appChips.Add(chip);
             }
-            Chip("Kids games", 24, 656, 142, null, true).Click += (s, e) => ShowMenu(kidsMenu, (Control)s);
-            Chip("All apps", 174, 656, 142, null, true).Click += (s, e) => ShowMenu(appsMenu, (Control)s);
+            Chip("Kids games", 24, 704, 142, null, true).Click += (s, e) => ShowMenu(kidsMenu, (Control)s);
+            Chip("All apps", 174, 704, 142, null, true).Click += (s, e) => ShowMenu(appsMenu, (Control)s);
             foreach (var m in new[] { kidsMenu, appsMenu })
             {
                 m.Renderer = new ToolStripProfessionalRenderer(new DarkColors());
@@ -694,7 +812,7 @@ namespace BraviaRemote
             }
 
             var field = new FieldPanel();
-            field.SetBounds(S(24), S(706), S(292), S(40));
+            field.SetBounds(S(24), S(754), S(292), S(40));
             Controls.Add(field);
             var kb = new Label { Text = Glyph.Keyboard, Font = Theme.Icon(11f), ForeColor = Theme.Muted, BackColor = Theme.Surface, TextAlign = ContentAlignment.MiddleCenter };
             kb.SetBounds(S(10), 0, S(24), S(40));
@@ -856,6 +974,7 @@ namespace BraviaRemote
                     int vol; bool mute;
                     tv.Volume(out vol, out mute);
                     SetStatus(mute ? "On  ·  Muted" : "On  ·  Volume " + vol, Theme.Green);
+                    UpdateBrightness();
                 }
                 catch
                 {
@@ -965,6 +1084,8 @@ namespace BraviaRemote
                 case Keys.I: key = "Input"; break;
                 case Keys.T: input.Focus(); return true;
                 case Keys.S: ShowScreen(); return true;
+                case Keys.OemOpenBrackets: bright.Step(-1); return true;
+                case Keys.OemCloseBrackets: bright.Step(1); return true;
             }
             if (key == null) return base.ProcessCmdKey(ref msg, keyData);
             SendKey(key);

@@ -210,6 +210,32 @@ namespace BraviaRemote
             }
         }
 
+        // Picture brightness (backlight on LCD models). Range comes from the TV (0-50 on the KD-43X80L).
+        public bool Brightness(out int value, out int min, out int max)
+        {
+            value = 0; min = 0; max = 50;
+            foreach (Dictionary<string, object> s in (object[])Call("video", "getPictureQualitySettings", "[{\"target\":\"brightness\"}]", "1.0")[0])
+            {
+                if ((string)s["target"] != "brightness") continue;
+                if (s.ContainsKey("isAvailable") && !Convert.ToBoolean(s["isAvailable"])) return false;
+                value = Convert.ToInt32(s["currentValue"]);
+                var cand = s.ContainsKey("candidate") ? (object[])s["candidate"] : new object[0];
+                if (cand.Length > 0)
+                {
+                    var c = (Dictionary<string, object>)cand[0];
+                    if (c.ContainsKey("min")) min = Convert.ToInt32(c["min"]);
+                    if (c.ContainsKey("max")) max = Convert.ToInt32(c["max"]);
+                }
+                return true;
+            }
+            return false;
+        }
+
+        public void SetBrightness(int value)
+        {
+            Call("video", "setPictureQualitySettings", "[{\"settings\":[{\"target\":\"brightness\",\"value\":" + J(value.ToString()) + "}]}]", "1.0");
+        }
+
         public void LaunchApp(string uri)
         {
             Call("appControl", "setActiveApp", "[{\"uri\":" + J(uri) + ",\"data\":\"\"}]", "1.0");
